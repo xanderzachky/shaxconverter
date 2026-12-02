@@ -1,0 +1,125 @@
+name: shaxconvert-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        required: true
+      source_url:
+        required: true
+      project_name:
+        required: false
+        default: android-project
+      project_subdir:
+        required: false
+        default: ""
+      build_type:
+        required: false
+        default: debug
+      sha256:
+        required: false
+        default: ""
+      callback_url:
+        required: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      JOB_ID: ${{ inputs.job_id }}
+      CALLBACK_URL: ${{ inputs.callback_url }}
+      SHAX_SECRET: ${{ secrets.SHAXCONVERT_WEBHOOK_SECRET }}
+    steps:
+      - name: Prepare reporter
+        run: |
+          cat > report.sh <<'EOS'
+          #!/usr/bin/env bash
+          report() {
+            body=$(jq -nc \
+              --arg job "$JOB_ID" \
+              --arg status "$1" \
+              --arg stage "$2" \
+              --arg error "$3" \
+              --arg run "$GITHUB_RUN_ID" \
+              --arg url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+              '{type:"build_report",job_id:$job,status:$status,stage:$stage,error:$error,run_id:$run,run_url:$url}')
+            sig=$(printf '%s' "$body" | openssl dgst -sha256 -hmac "$SHAX_SECRET" | awk '{print $NF}')
+            curl -sS -X POST "$CALLBACK_URL" \
+              -H 'content-type: application/json' \
+              -H "x-shax-signature: sha256=$sig" \
+              -d "$body"
+          }
+          EOS
+          chmod +x report.sh
+
+      - name: Fetch and validate source
+        run: |
+          source ./report.sh
+          report VALIDATING "Downloading source" ""
+          curl -fsSL "${{ inputs.source_url }}" -o project.zip
+          if [ -n "${{ inputs.sha256 }}" ]; then
+            echo "${{ inputs.sha256 }}  project.zip" | sha256sum -c -
+          fi
+          mkdir -p work
+          unzip -q project.zip -d work
+          if find work -type l | grep -q .; then
+            report FAILED "Invalid project" "The archive contains symbolic links."
+            exit 1
+          fi
+          ROOT="work/${{ inputs.project_subdir }}"
+          if [ ! -f "$ROOT/settings.gradle" ] && [ ! -f "$ROOT/settings.gradle.kts" ] && [ ! -f "$ROOT/build.gradle" ] && [ ! -f "$ROOT/build.gradle.kts" ]; then
+            report FAILED "Invalid project" "No settings.gradle or build.gradle found in the archive."
+            exit 1
+          fi
+          echo "PROJECT_ROOT=$ROOT" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Build debug APK
+        run: |
+          source ./report.sh
+          report BUILDING "Gradle assembleDebug" ""
+          cd "$PROJECT_ROOT"
+          if [ -f gradlew ]; then chmod +x gradlew; GRADLE=./gradlew; else GRADLE=gradle; fi
+          set +e
+          $GRADLE assembleDebug --no-daemon --stacktrace 2>&1 | tee build.log
+          STATUS=${PIPESTATUS[0]}
+          set -e
+          if [ "$STATUS" -ne 0 ]; then
+            tail -n 15 build.log > tail.txt
+            report FAILED "Compilation failed" "$(cat tail.txt)"
+            exit "$STATUS"
+          fi
+
+      - name: Upload APK
+        run: |
+          source ./report.sh
+          report UPLOADING "Collecting the APK" ""
+          APK=$(find "$PROJECT_ROOT" -name "*.apk" -path "*debug*" | head -n 1)
+          if [ -z "$APK" ]; then
+            report FAILED "APK missing" "Gradle finished but no debug APK was produced."
+            exit 1
+          fi
+          TS=$(date +%s)
+          SIG=$(printf '%s' "$JOB_ID.$TS" | openssl dgst -sha256 -hmac "$SHAX_SECRET" | awk '{print $NF}')
+          ARTIFACT_URL="${CALLBACK_URL%/webhook}/artifact"
+          curl -fsS -X POST "$ARTIFACT_URL" \
+            -H "x-shax-timestamp: $TS" \
+            -H "x-shax-signature: sha256=$SIG" \
+            -F "job_id=$JOB_ID" \
+            -F "file_name=$(basename "$APK")" \
+            -F "github_artifact_id=$GITHUB_RUN_ID" \
+            -F "file=@$APK;type=application/vnd.android.package-archive"
+          report SUCCESS "APK uploaded" ""
+
+      - name: Clean workspace
+        if: always()
+        run: rm -rf work project.zip build.log tail.txt report.sh || true
